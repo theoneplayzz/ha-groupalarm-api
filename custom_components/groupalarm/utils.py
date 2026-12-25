@@ -27,6 +27,20 @@ def is_alarm_active(alarm: dict | None) -> bool:
     return datetime.now(UTC) < end_dt
 
 
+def alarm_age_seconds(alarm: dict | None) -> float | None:
+    """Seconds since the alarm started, None without a readable startDate."""
+
+    try:
+        start = datetime.fromisoformat(alarm["startDate"].replace("Z", "+00:00"))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=UTC)
+
+    return (datetime.now(UTC) - start).total_seconds()
+
+
 # what3words addresses: three words joined by dots, e.g. ///tisch.lampe.wald
 # or "W3W: tisch.lampe.wald". Without a marker, every word needs at least
 # 3 letters and the match must not be part of a URL, e-mail or domain.

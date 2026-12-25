@@ -16,8 +16,8 @@ from .api import (
     GroupAlarmAuthError,
     GroupAlarmRateLimitError,
 )
-from .const import DOMAIN, EVENT_AUTH_FAILED, EVENT_NEW_ALARM
-from .utils import find_what3words, is_alarm_active
+from .const import DOMAIN, EVENT_AUTH_FAILED, EVENT_NEW_ALARM, EVENT_OWN_FEEDBACK
+from .utils import alarm_age_seconds, find_what3words, is_alarm_active
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,6 +65,12 @@ RESULT_ERROR = "error"
 
 # Remember this many alarm IDs to fire the new-alarm event only once.
 KNOWN_ALARMS_MAX = 200
+
+# GroupAlarm can create the same alarm twice. The entities only show the latest
+# one, so the own answer is also looked up for other running alarms that
+# started within this time, at most OTHER_ALARMS_MAX per organization.
+OTHER_ALARMS_MAX_AGE = 3600
+OTHER_ALARMS_MAX = 3
 
 
 def alarm_groups(alarm_resources) -> list[str]:
@@ -131,6 +137,11 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         # New-alarm detection shared by both alarm paths.
         self._known_alarm_ids: list[int] = []
         self._known_seeded = False
+
+        # Own answers: alarms whose answer is settled (nothing left to report).
+        self._own_feedback_done: list[int] = []
+        self._own_feedback_seeded = False
+        self._other_alarms_task: asyncio.Task | None = None
 
         # Second alarm path (GET /alarms/alarmed).
         self.alarmed_scan_interval = max(int(alarmed_scan_interval or 0), 0)
@@ -210,6 +221,120 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         )
 
         return True
+
+    # ------------------------------------------------------------------
+    # Own-feedback event
+    # ------------------------------------------------------------------
+
+    @callback
+    def _async_handle_own_feedback(
+        self, org_id: int, alarm: dict, latest: bool, silent: bool = False
+    ) -> None:
+        """Fire EVENT_OWN_FEEDBACK once per running alarm that was answered."""
+
+        alarm_id = alarm.get("id")
+        own = alarm.get("selfFeedback") or {}
+
+        if (
+            not alarm_id
+            or alarm_id in self._own_feedback_done
+            or own.get("state") != "RESPONDED"
+        ):
+            return
+
+        self._own_feedback_done.append(alarm_id)
+        del self._own_feedback_done[:-KNOWN_ALARMS_MAX]
+
+        if silent or not is_alarm_active(alarm):
+            return
+
+        self.hass.bus.async_fire(
+            EVENT_OWN_FEEDBACK,
+            {
+                "alarm_id": alarm_id,
+                "organization_id": org_id,
+                "organization_name": self.org_info.get(org_id, {}).get("name"),
+                "response": bool(own.get("feedback")),
+                "keyword": (alarm.get("event") or {}).get("name"),
+                "message": alarm.get("message"),
+                "start_date": alarm.get("startDate"),
+                "latest": latest,
+            },
+        )
+
+    @callback
+    def _async_check_own_feedback(self, organizations: dict) -> None:
+        """Look for own answers on the latest and on other running alarms."""
+
+        silent = not self._own_feedback_seeded
+        self._own_feedback_seeded = True
+        others = []
+
+        for org_id, org_data in organizations.items():
+            latest = org_data.get("latest_alarm")
+            if latest:
+                self._async_handle_own_feedback(
+                    org_id, latest, latest=True, silent=silent
+                )
+
+            candidates = [
+                (org_id, alarm["id"])
+                for alarm in (org_data.get("alarms") or [])[1:]
+                if isinstance(alarm, dict)
+                and alarm.get("id")
+                and alarm["id"] not in self._own_feedback_done
+                and is_alarm_active(alarm)
+                and (age := alarm_age_seconds(alarm)) is not None
+                and age <= OTHER_ALARMS_MAX_AGE
+            ]
+            others.extend(candidates[:OTHER_ALARMS_MAX])
+
+        if not others or (
+            self._other_alarms_task and not self._other_alarms_task.done()
+        ):
+            return
+
+        # In the background: extra requests must never delay a new alarm.
+        create_task = (
+            self.config_entry.async_create_background_task
+            if self.config_entry
+            else self.hass.async_create_background_task
+        )
+        args = (self.hass,) if self.config_entry else ()
+        self._other_alarms_task = create_task(
+            *args,
+            self._async_check_other_alarms(others, silent),
+            name=f"GroupAlarm {self.hub_name} other running alarms",
+        )
+
+    async def _async_check_other_alarms(
+        self, others: list[tuple[int, int]], silent: bool
+    ) -> None:
+        """Load running alarms that are not the latest one of their organization."""
+
+        for org_id, alarm_id in others:
+            try:
+                alarm = await self.api.get_alarm(alarm_id)
+                if not isinstance(alarm, dict):
+                    raise TypeError("alarm details are not an object")
+                own = self._build_self_feedback(alarm)
+            except Exception as err:  # never affects the entities
+                # Token errors and rate limits are handled by the normal polling.
+                _LOGGER.debug(
+                    "Loading details of GroupAlarm alarm %s failed: %s",
+                    alarm_id,
+                    str(err) or err.__class__.__name__,
+                )
+                if isinstance(err, (GroupAlarmAuthError, GroupAlarmRateLimitError)):
+                    return
+                continue
+
+            self._async_handle_own_feedback(
+                org_id,
+                {**alarm, "id": alarm_id, "selfFeedback": own},
+                latest=False,
+                silent=silent,
+            )
 
     # ------------------------------------------------------------------
     # Second alarm path: GET /alarms/alarmed
@@ -769,6 +894,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 result["organizations"][org_id] = org_data
 
             self._detect_new_alarms_from_lists(result["organizations"])
+            self._async_check_own_feedback(result["organizations"])
 
             self._auth_failed_reported = False
             self._async_clear_auth_issue()

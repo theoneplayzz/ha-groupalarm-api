@@ -21,5 +21,7 @@ CONF_ALARMED_SCAN_INTERVAL = "alarmed_scan_interval"
 DEFAULT_ALARMED_SCAN_INTERVAL = 3
 
 EVENT_NEW_ALARM = "groupalarm_new_alarm"
+# Fired once per alarm when the own answer (accept/decline) shows up in GroupAlarm.
+EVENT_OWN_FEEDBACK = "groupalarm_own_feedback"
 # Fired once when GroupAlarm rejects the API token (re-authentication needed).
 EVENT_AUTH_FAILED = "groupalarm_auth_failed"
