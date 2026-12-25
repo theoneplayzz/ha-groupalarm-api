@@ -230,6 +230,22 @@ Alarme, die beim Start von Home Assistant schon laufen, lösen kein Ereignis aus
 
 ---
 
+## ✅ Ereignis `groupalarm_own_feedback`
+
+Sobald deine eigene Zu- oder Absage bei einem laufenden Alarm in GroupAlarm steht, feuert die Integration einmal das
+Ereignis `groupalarm_own_feedback`, egal ob du in der App, über Home Assistant oder anderswo geantwortet hast.
+
+Die Sensoren zeigen nur den neuesten Alarm. Das Ereignis kommt auch für andere laufende Alarme, die höchstens eine
+Stunde alt sind, z. B. wenn die Leitstelle denselben Alarm doppelt auslöst. Je Organisation werden dafür höchstens drei
+weitere Alarme abgefragt, und nur solange dort noch keine Antwort von dir steht.
+
+Daten: `alarm_id`, `organization_id`, `organization_name`, `response` (`true` = Zusage, `false` = Absage), `keyword`,
+`message`, `start_date`, `latest` (`true` = der Alarm, den die Sensoren zeigen).
+
+Antworten, die beim Start von Home Assistant schon vorliegen, lösen kein Ereignis aus.
+
+---
+
 ## 📍 what3words
 
 Steht im Alarmtext eine what3words-Adresse (z. B. `///tisch.lampe.wald` oder `W3W: tisch.lampe.wald`), liefert der
