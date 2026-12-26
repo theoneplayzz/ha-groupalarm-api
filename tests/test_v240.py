@@ -109,8 +109,11 @@ async def test_auth_failure_starts_reauth_and_fires_event_once(hass):
         raise GroupAlarmAuthError()
 
     api.get_alarms = denied
-    await tick(hass, 31)
-    await tick(hass, 31)
+    for _ in range(4):
+        await tick(hass, 61)
+    assert events == []  # a few rejections are only an error
+    await tick(hass, 61)
+    await tick(hass, 61)
 
     assert len(events) == 1
     assert events[0].data == {"entry_id": entry.entry_id, "title": "Jannis"}
@@ -228,7 +231,8 @@ async def test_auth_failure_creates_and_clears_repair_issue(hass):
         raise GroupAlarmAuthError()
 
     api.get_alarms = denied
-    await tick(hass, 31)
+    for _ in range(5):
+        await tick(hass, 61)
 
     registry = ir.async_get(hass)
     issue = registry.async_get_issue("groupalarm", f"auth_failed_{entry.entry_id}")

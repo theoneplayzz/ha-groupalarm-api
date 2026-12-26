@@ -212,11 +212,17 @@ async def test_new_alarm_and_api_error_recovery(hass):
         await _tick(hass)
         assert hass.states.get("binary_sensor.umweltschutzeinheit_active").state == "off"
 
-        # API error -> unavailable, then recovery with a brand new alarm
+        # API down for longer -> unavailable, then recovery with a brand new alarm
         async def boom(*a, **kw):
             raise TimeoutError
         api.get_alarms = boom
         await _tick(hass, 12)
+        assert hass.states.get("sensor.umweltschutzeinheit_latest_alarm").state != "unavailable"
+        entry = hass.config_entries.async_entries("groupalarm")[0]
+        success = hass.data["groupalarm"][entry.entry_id]._org_success
+        for org_id in success:
+            success[org_id] -= timedelta(seconds=300)
+        await _tick(hass, 40)
         assert hass.states.get("sensor.umweltschutzeinheit_latest_alarm").state == "unavailable"
 
         new = api._alarm()
@@ -226,6 +232,6 @@ async def test_new_alarm_and_api_error_recovery(hass):
         async def detail(alarm_id):
             return dict(new)
         api.get_alarms, api.get_alarm = alarms, detail
-        await _tick(hass, 18)
+        await _tick(hass, 120)
         assert hass.states.get("sensor.umweltschutzeinheit_latest_alarm").state == "7050000"
         assert hass.states.get("binary_sensor.umweltschutzeinheit_active").state == "on"

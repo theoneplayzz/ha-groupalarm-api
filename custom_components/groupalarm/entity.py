@@ -44,3 +44,9 @@ class GroupAlarmOrgEntity(CoordinatorEntity):
             manufacturer="GroupAlarm",
             model="Organization",
         )
+
+    @property
+    def available(self) -> bool:
+        # Not last_update_success: one failed poll keeps the last data, and one
+        # failing organization does not affect the others.
+        return self.coordinator.is_org_available(self.org_id)

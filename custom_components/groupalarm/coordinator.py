@@ -5,6 +5,8 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 
+import aiohttp
+from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
@@ -17,7 +19,7 @@ from .api import (
     GroupAlarmRateLimitError,
 )
 from .const import DOMAIN, EVENT_AUTH_FAILED, EVENT_NEW_ALARM, EVENT_OWN_FEEDBACK
-from .utils import alarm_age_seconds, find_what3words, is_alarm_active
+from .utils import alarm_age_seconds, alarm_keyword, find_what3words, is_alarm_active
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,6 +40,17 @@ MIN_SCAN_INTERVAL = 1
 # header of the server is honoured up to MAX_RETRY_AFTER.
 MAX_BACKOFF = 60
 MAX_RETRY_AFTER = 300
+
+# Short outages do not make the entities unavailable: an organization keeps its
+# last data for this many seconds (or three scan intervals, if longer).
+GRACE_SECONDS = 120
+
+# GroupAlarm has to reject the token this many times in a row before a new
+# login is requested. A single HTTP 401 is only an error like any other.
+AUTH_FAILURES_MAX = 5
+
+# Survives setup retries, which create a new coordinator every time.
+DATA_AUTH_FAILURES = f"{DOMAIN}_auth_failures"
 
 
 def backoff_seconds(base: float, failures: int, err: Exception | None = None) -> float:
@@ -133,10 +146,17 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         self._last_slow_refresh = None
         self._update_lock = asyncio.Lock()
         self._detail_error_logged: set[int] = set()
+        self._org_error_logged: set[int] = set()
 
         # New-alarm detection shared by both alarm paths.
         self._known_alarm_ids: list[int] = []
         self._known_seeded = False
+        # IDs in the last alarm list of each organization (missing = never loaded).
+        self._listed_ids: dict[int, set[int]] = {}
+
+        # Last successful poll per organization, and those without usable data.
+        self._org_success: dict[int, datetime] = {}
+        self._unavailable_orgs: set[int] = set()
 
         # Own answers: alarms whose answer is settled (nothing left to report).
         self._own_feedback_done: list[int] = []
@@ -161,6 +181,26 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
             "last_detection": None,
         }
         self.list_stats = {"detections": 0, "last_detection": None}
+
+    # ------------------------------------------------------------------
+    # Availability per organization
+    # ------------------------------------------------------------------
+
+    def is_org_available(self, org_id: int) -> bool:
+        return self.data is not None and org_id not in self._unavailable_orgs
+
+    def _update_unavailable_orgs(self, now: datetime) -> bool:
+        """Mark organizations without recent data. Returns True on a change."""
+
+        grace = timedelta(seconds=max(GRACE_SECONDS, 3 * int(self.scan_interval)))
+        unavailable = {
+            org_id
+            for org_id in self.orgs
+            if (last := self._org_success.get(org_id)) is None or now - last > grace
+        }
+        changed = unavailable != self._unavailable_orgs
+        self._unavailable_orgs = unavailable
+        return changed
 
     # ------------------------------------------------------------------
     # New-alarm event
@@ -204,7 +244,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 "alarm_id": alarm_id,
                 "organization_id": org_id,
                 "organization_name": org.get("name"),
-                "keyword": (alarm.get("event") or {}).get("name"),
+                "keyword": alarm_keyword(alarm),
                 "message": alarm.get("message"),
                 "what3words": find_what3words(alarm.get("message")),
                 "alarm_groups": alarm_groups(alarm.get("alarmResources")),
@@ -255,7 +295,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 "organization_id": org_id,
                 "organization_name": self.org_info.get(org_id, {}).get("name"),
                 "response": bool(own.get("feedback")),
-                "keyword": (alarm.get("event") or {}).get("name"),
+                "keyword": alarm_keyword(alarm),
                 "message": alarm.get("message"),
                 "start_date": alarm.get("startDate"),
                 "latest": latest,
@@ -376,8 +416,8 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 and datetime.now(UTC) < self._alarmed_pause_until
             )
         ):
-            # After a rejected token the normal polling stops until the
-            # entry is re-authenticated (and reloaded); so does this one.
+            # While the token is rejected only the normal polling keeps
+            # trying; this path continues as soon as that one succeeds.
             return
 
         self._alarmed_running = True
@@ -407,7 +447,12 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         new = False
 
         for alarm in alarms:
-            if alarm.get("organizationID") not in self.orgs:
+            if (
+                not isinstance(alarm, dict)
+                or alarm.get("organizationID") not in self.orgs
+                # Without a first alarm list nobody knows which ones are new.
+                or alarm["organizationID"] not in self._listed_ids
+            ):
                 continue
 
             if self._async_handle_new_alarm(alarm, "alarmed"):
@@ -531,30 +576,46 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 distance=distance,
                 duration=duration,
             )
-        except GroupAlarmApiError as err:
-            if err.status != 409:
+        except Exception as err:
+            status = err.status if isinstance(err, GroupAlarmApiError) else None
+
+            if status is not None and status != 409:
                 # The device may be gone (e.g. new phone): look it up again.
                 self.async_invalidate_device_id()
-            if err.status == 409:
+
+            if status == 409:
+                await self._async_refresh_alarm(alarm_id)
                 return {
                     **result,
                     "success": False,
                     "result": RESULT_ALREADY_ANSWERED,
                     "message": "Feedback was already given and cannot be changed",
                 }
-            return {
-                **result,
-                "success": False,
-                "result": RESULT_ERROR,
-                "message": str(err),
-            }
-        except Exception as err:
-            return {
-                **result,
-                "success": False,
-                "result": RESULT_ERROR,
-                "message": str(err) or err.__class__.__name__,
-            }
+
+            # After a timeout, a lost connection or a server error the feedback
+            # may have been stored nevertheless: look before reporting an error.
+            stored = None
+            if isinstance(err, (TimeoutError, aiohttp.ClientError)) or (
+                status is not None and status >= 500
+            ):
+                stored = await self._async_get_stored_answer(alarm_id)
+
+            if stored is None:
+                return {
+                    **result,
+                    "success": False,
+                    "result": RESULT_ERROR,
+                    "message": str(err) or err.__class__.__name__,
+                }
+
+            if stored is not bool(response):
+                await self._async_refresh_alarm(alarm_id)
+                return {
+                    **result,
+                    "success": False,
+                    "result": RESULT_ALREADY_ANSWERED,
+                    "message": "Feedback was already given and cannot be changed",
+                }
 
         if comment:
             # GroupAlarm accepts a comment right after the feedback with 200,
@@ -569,12 +630,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
             except Exception as err:  # feedback itself already succeeded
                 _LOGGER.warning("Sending GroupAlarm comment failed: %s", err)
 
-        # Force fresh alarm details so selfFeedback reflects the new answer.
-        for org_id, cached in list(self._alarm_cache.items()):
-            if cached["id"] == alarm_id:
-                self._alarm_cache.pop(org_id, None)
-
-        await self.async_refresh()
+        await self._async_refresh_alarm(alarm_id)
 
         return {
             **result,
@@ -582,6 +638,28 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
             "result": RESULT_SENT,
             "message": "Feedback sent",
         }
+
+    async def _async_refresh_alarm(self, alarm_id: int) -> None:
+        """Refresh with fresh alarm details, so selfFeedback is up to date."""
+
+        for org_id, cached in list(self._alarm_cache.items()):
+            if cached["id"] == alarm_id:
+                self._alarm_cache.pop(org_id, None)
+
+        await self.async_refresh()
+
+    async def _async_get_stored_answer(self, alarm_id: int) -> bool | None:
+        """Own answer GroupAlarm has stored for an alarm, None without one."""
+
+        await asyncio.sleep(COMMENT_DELAY_SECONDS)
+
+        try:
+            own = self._build_self_feedback(await self.api.get_alarm(alarm_id))
+        except Exception as err:
+            _LOGGER.debug("Checking the feedback of alarm %s failed: %s", alarm_id, err)
+            return None
+
+        return bool(own["feedback"]) if own["state"] == "RESPONDED" else None
 
     def _build_self_feedback(self, alarm: dict):
         """Berechnet eigenes Feedback aus Alarmdaten"""
@@ -634,8 +712,8 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
     async def _async_refresh_slow_data_safe(self, now: datetime) -> None:
         """Run the slow refresh without letting its errors stop alarm polling.
 
-        Without any organizations loaded yet there is nothing to poll, so the
-        error is raised in that case only.
+        Until it succeeded once the own user is unknown, so the error is raised
+        in that case only.
         """
 
         try:
@@ -643,7 +721,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         except GroupAlarmAuthError:
             raise
         except Exception as err:
-            if not self._organizations:
+            if self._last_slow_refresh is None:
                 raise
 
             _LOGGER.warning(
@@ -658,6 +736,9 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         """Refresh data that rarely changes: organizations, user, appointments."""
 
         organizations = await self.api.get_organizations()
+        if not organizations:
+            raise ValueError("GroupAlarm returned no organizations")
+
         user = await self.api.get_user()
 
         self._organizations = organizations
@@ -811,26 +892,26 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
     def _detect_new_alarms_from_lists(self, organizations: dict) -> None:
         """First path: new alarm IDs in the per-organization alarm lists."""
 
-        if not self._known_seeded:
-            # Do not fire for alarms that already existed at startup.
-            self._seed_known_alarms(
-                alarm.get("id")
-                for org_data in organizations.values()
-                for alarm in org_data.get("alarms") or []
-            )
-            return
-
         for org_id, org_data in organizations.items():
             alarms = org_data.get("alarms") or []
+            previous = self._listed_ids.get(org_id)
+            self._listed_ids[org_id] = {alarm.get("id") for alarm in alarms}
+
+            if previous is None:
+                # Do not fire for alarms that already existed at startup.
+                self._seed_known_alarms(alarm.get("id") for alarm in alarms)
+                continue
+
             if not alarms:
                 continue
 
             # Several alarms may have started since the last poll. Only look at
-            # those above the first known one: an old alarm can move up into
-            # the list when another one is deleted.
+            # those above the first one of the previous list: an old alarm can
+            # move up into the list when another one is deleted. An alarm that
+            # only the second path has seen so far must not end the search.
             newer = []
             for alarm in alarms:
-                if alarm.get("id") in self._known_alarm_ids:
+                if alarm.get("id") in previous:
                     break
                 newer.append(alarm)
 
@@ -870,61 +951,145 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 "appointments": dict(self._appointments),
             }
 
-            org_ids = [
-                org["id"] for org in self._organizations if org["id"] in self.orgs
-            ]
+            # Always poll the selected organizations, even if the (rarely
+            # refreshed) organization list is incomplete.
+            org_ids = list(self.orgs)
 
             # Query the organizations in parallel (shorter reaction time with
             # several organizations, and one slow organization does not delay
-            # the others). Errors are raised after all of them finished.
+            # the others). An error of one organization does not affect the
+            # others; it is only raised when none of them could be loaded.
             fetched = await asyncio.gather(
                 *(self._async_fetch_org(org_id, now) for org_id in org_ids),
                 return_exceptions=True,
             )
 
-            for item in fetched:
-                if isinstance(item, GroupAlarmAuthError):
+            errors = {}
+            loaded = {}
+
+            for org_id, item in zip(org_ids, fetched, strict=True):
+                if isinstance(item, Exception):
+                    errors[org_id] = item
+                elif isinstance(item, BaseException):
                     raise item
+                else:
+                    loaded[org_id] = item
 
-            for item in fetched:
-                if isinstance(item, BaseException):
-                    raise item
+            if errors and not loaded:
+                raise next(
+                    (e for e in errors.values() if isinstance(e, GroupAlarmAuthError)),
+                    next(iter(errors.values())),
+                )
 
-            for org_id, org_data in zip(org_ids, fetched, strict=True):
-                result["organizations"][org_id] = org_data
+            for org_id in loaded:
+                self._org_success[org_id] = now
+            self._update_unavailable_orgs(now)
 
-            self._detect_new_alarms_from_lists(result["organizations"])
-            self._async_check_own_feedback(result["organizations"])
+            previous = (self.data or {}).get("organizations", {})
+            for org_id in org_ids:
+                if org_id in loaded:
+                    result["organizations"][org_id] = loaded[org_id]
+                elif org_id in previous:
+                    result["organizations"][org_id] = previous[org_id]
 
-            self._auth_failed_reported = False
-            self._async_clear_auth_issue()
+            self._log_org_errors(errors)
+
+            self._detect_new_alarms_from_lists(loaded)
+            self._async_check_own_feedback(loaded)
+
+            self._async_auth_ok()
             self.last_success = datetime.now(UTC)
-            self.last_error = None
-            self._list_failures = 0
+            self.last_error = (
+                "; ".join(
+                    f"{self.org_info.get(org_id, {}).get('name') or org_id}: "
+                    f"{str(err) or err.__class__.__name__}"
+                    for org_id, err in errors.items()
+                )
+                or None
+            )
+
+            # Only a rate limit slows down the organizations that still work.
+            limit = next(
+                (e for e in errors.values() if isinstance(e, GroupAlarmRateLimitError)),
+                None,
+            )
+            self._list_failures = self._list_failures + 1 if limit else 0
+            base = max(int(self.scan_interval), MIN_SCAN_INTERVAL)
             self.update_interval = timedelta(
-                seconds=max(int(self.scan_interval), MIN_SCAN_INTERVAL)
+                seconds=max(base, backoff_seconds(base, self._list_failures, limit))
             )
 
             return result
 
-        except GroupAlarmAuthError as err:
-            self.last_error = "auth"
-            self._async_report_auth_failed()
-            raise ConfigEntryAuthFailed(
-                "GroupAlarm rejected the API token, please re-authenticate"
-            ) from err
-
         except Exception as err:
-            self.last_error = str(err) or err.__class__.__name__
+            auth = isinstance(err, GroupAlarmAuthError)
+            self.last_error = "auth" if auth else str(err) or err.__class__.__name__
+
+            if auth and self._count_auth_failure() >= AUTH_FAILURES_MAX:
+                if self.data is None:
+                    # During setup Home Assistant itself requests the new login.
+                    self._async_report_auth_failed()
+                    raise ConfigEntryAuthFailed(
+                        "GroupAlarm rejected the API token, please re-authenticate"
+                    ) from err
+
+                # Request a new login, but keep trying: if the token is
+                # accepted again, everything continues without the user.
+                self._async_report_auth_failed(start_reauth=True)
+
             self._list_failures += 1
             base = max(int(self.scan_interval), MIN_SCAN_INTERVAL)
             self.update_interval = timedelta(
                 seconds=max(base, backoff_seconds(base, self._list_failures, err))
             )
+
+            if self._update_unavailable_orgs(datetime.now(UTC)) and self.data:
+                # Home Assistant only reports the first failed update.
+                self.async_update_listeners()
+
+            if auth:
+                raise UpdateFailed("GroupAlarm rejected the API token") from err
             raise UpdateFailed(self.last_error) from err
 
+    def _log_org_errors(self, errors: dict) -> None:
+        """Log once when an organization starts failing while others work."""
+
+        for org_id, err in errors.items():
+            if org_id not in self._org_error_logged:
+                _LOGGER.warning(
+                    "Loading GroupAlarm organization %s failed: %s",
+                    org_id,
+                    str(err) or err.__class__.__name__,
+                )
+        self._org_error_logged = set(errors)
+
+    # ------------------------------------------------------------------
+    # Rejected token
+    # ------------------------------------------------------------------
+
+    def _count_auth_failure(self) -> int:
+        failures = self.hass.data.setdefault(DATA_AUTH_FAILURES, {})
+        key = self.config_entry.entry_id if self.config_entry else self.hub_name
+        failures[key] = failures.get(key, 0) + 1
+        return failures[key]
+
     @callback
-    def _async_report_auth_failed(self) -> None:
+    def _async_auth_ok(self) -> None:
+        """The token works (again): forget rejections and the login request."""
+
+        entry = self.config_entry
+        key = entry.entry_id if entry else self.hub_name
+        self.hass.data.get(DATA_AUTH_FAILURES, {}).pop(key, None)
+
+        if self._auth_failed_reported and entry is not None:
+            for flow in list(entry.async_get_active_flows(self.hass, {SOURCE_REAUTH})):
+                self.hass.config_entries.flow.async_abort(flow["flow_id"])
+
+        self._auth_failed_reported = False
+        self._async_clear_auth_issue()
+
+    @callback
+    def _async_report_auth_failed(self, start_reauth: bool = False) -> None:
         """Fire EVENT_AUTH_FAILED once until the token works again."""
 
         if self._auth_failed_reported:
@@ -934,6 +1099,8 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
 
         entry = self.config_entry
         if entry is not None:
+            if start_reauth:
+                entry.async_start_reauth(self.hass)
             ir.async_create_issue(
                 self.hass,
                 DOMAIN,
