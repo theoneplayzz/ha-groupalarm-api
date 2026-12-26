@@ -27,6 +27,13 @@ def is_alarm_active(alarm: dict | None) -> bool:
     return datetime.now(UTC) < end_dt
 
 
+def alarm_keyword(alarm: dict | None) -> str | None:
+    """Name of the event (keyword), None if there is none."""
+
+    event = (alarm or {}).get("event")
+    return event.get("name") if isinstance(event, dict) else None
+
+
 def alarm_age_seconds(alarm: dict | None) -> float | None:
     """Seconds since the alarm started, None without a readable startDate."""
 

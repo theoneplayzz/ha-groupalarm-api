@@ -273,9 +273,14 @@ Zustand beider Alarmierungswege (ohne Token, ohne Alarmtexte und ohne Daten ande
 
 ## 🔑 Neu anmelden (abgelaufener API-Token)
 
-Lehnt GroupAlarm den API-Token ab (HTTP 401, z. B. weil der Schlüssel gelöscht wurde), hört die Integration auf
-abzufragen und Home Assistant zeigt unter **Einstellungen → Geräte & Dienste** „Neu konfigurieren / erneut
-authentifizieren“ an. Dort einen neuen Token eintragen; Organisationen, Optionen und Entitäten bleiben erhalten.
+Lehnt GroupAlarm den API-Token fünfmal hintereinander ab (HTTP 401, z. B. weil der Schlüssel gelöscht wurde), zeigt
+Home Assistant unter **Einstellungen → Geräte & Dienste** „Neu konfigurieren / erneut authentifizieren“ an. Dort einen
+neuen Token eintragen; Organisationen, Optionen und Entitäten bleiben erhalten. Die Integration fragt währenddessen
+höchstens einmal pro Minute weiter und läuft von selbst wieder an, sobald GroupAlarm den Token wieder annimmt. Nur wenn
+der Token schon beim Start fünfmal abgelehnt wird, wartet sie auf die neue Anmeldung.
+
+Bei kurzen Aussetzern (bis 2 Minuten) behalten die Entitäten ihren letzten Wert. Fällt nur eine Organisation aus,
+laufen die anderen weiter.
 
 Zusätzlich wird einmal das Ereignis `groupalarm_auth_failed` ausgelöst (Daten: `entry_id`, `title`), z. B. für
 eine Push-Nachricht:
