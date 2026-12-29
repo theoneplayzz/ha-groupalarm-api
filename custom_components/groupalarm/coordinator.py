@@ -7,10 +7,12 @@ from datetime import UTC, datetime, timedelta
 
 import aiohttp
 from homeassistant.config_entries import SOURCE_REAUTH
-from homeassistant.core import callback
+from homeassistant.core import CoreState, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.start import async_at_started
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
@@ -31,9 +33,14 @@ SLOW_REFRESH_INTERVAL = timedelta(minutes=10)
 
 # When the slow refresh fails, try again after this delay instead of waiting
 # for the full SLOW_REFRESH_INTERVAL (and instead of retrying on every poll).
+# Doubles with every failure in a row, up to SLOW_REFRESH_INTERVAL.
 SLOW_REFRESH_RETRY = timedelta(minutes=1)
 
 MIN_SCAN_INTERVAL = 1
+
+# A new alarm waits at most this long for its details (feedback of all members).
+# After that it is reported with the data of the alarm list.
+DETAIL_WAIT_SECONDS = 3
 
 # After errors both alarm paths slow down (doubling each time) up to this many
 # seconds, and go back to normal speed with the first success. A Retry-After
@@ -78,6 +85,25 @@ RESULT_ERROR = "error"
 
 # Remember this many alarm IDs to fire the new-alarm event only once.
 KNOWN_ALARMS_MAX = 200
+
+# The known alarm IDs are stored, so an alarm that started while Home Assistant
+# or the integration was restarting is still reported, and none is reported
+# twice. An unknown alarm that is older than this is not news any more.
+STORAGE_VERSION = 1
+RESTART_ALARM_MAX_AGE = 900
+
+# Automations attach their triggers while Home Assistant reports "started".
+# Events of alarms from before that wait this much longer.
+STARTED_DELAY_SECONDS = 5
+
+
+def known_alarms_store(hass, entry_id: str) -> Store:
+    return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}.known_alarms")
+
+
+def _is_old_news(alarm: dict) -> bool:
+    age = alarm_age_seconds(alarm)
+    return age is not None and age > RESTART_ALARM_MAX_AGE
 
 # GroupAlarm can create the same alarm twice. The entities only show the latest
 # one, so the own answer is also looked up for other running alarms that
@@ -144,8 +170,12 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         self._appointments = {}
         self._alarm_cache = {}
         self._last_slow_refresh = None
+        self._slow_task: asyncio.Task | None = None
+        self._slow_failures = 0
         self._update_lock = asyncio.Lock()
         self._detail_error_logged: set[int] = set()
+        # Organizations whose alarm details were refused with HTTP 429.
+        self._detail_limits: dict[int, GroupAlarmRateLimitError] = {}
         self._org_error_logged: set[int] = set()
 
         # New-alarm detection shared by both alarm paths.
@@ -153,6 +183,16 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         self._known_seeded = False
         # IDs in the last alarm list of each organization (missing = never loaded).
         self._listed_ids: dict[int, set[int]] = {}
+        # Organizations whose known alarms were stored before this start.
+        self._stored_orgs: set[int] = set()
+        self._store = (
+            known_alarms_store(hass, config_entry.entry_id) if config_entry else None
+        )
+        self._stored_data: dict | None = None
+        # Events wait here until the entities exist and automations can run.
+        self._hold_events = False
+        self._held_events: list[dict] = []
+        self._closed = False
 
         # Last successful poll per organization, and those without usable data.
         self._org_success: dict[int, datetime] = {}
@@ -164,6 +204,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         self._other_alarms_task: asyncio.Task | None = None
 
         # Second alarm path (GET /alarms/alarmed).
+        self._alarmed_seeded = False
         self.alarmed_scan_interval = max(int(alarmed_scan_interval or 0), 0)
         self._alarmed_unsub = None
         self._alarmed_running = False
@@ -203,6 +244,97 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         return changed
 
     # ------------------------------------------------------------------
+    # Known alarms across restarts
+    # ------------------------------------------------------------------
+
+    async def async_load_known_alarms(self) -> None:
+        """Load the alarm IDs known before the start and hold back events."""
+
+        self._hold_events = True
+
+        try:
+            data = await self._store.async_load()
+            known = [int(i) for i in data["alarm_ids"]] if data else []
+            orgs = {int(i) for i in data["organizations"]} if data else set()
+        except Exception as err:  # alarms matter more than this file
+            _LOGGER.warning("Loading the known GroupAlarm alarms failed: %s", err)
+            return
+
+        self._known_alarm_ids = known[-KNOWN_ALARMS_MAX:]
+        self._stored_orgs = orgs
+        self._stored_data = data
+
+    def _known_alarms_data(self) -> dict:
+        # An event that is still waiting must be repeated after another restart.
+        held = {event["alarm_id"] for event in self._held_events}
+        return {
+            "alarm_ids": [i for i in self._known_alarm_ids if i not in held],
+            "organizations": sorted(
+                org_id
+                for org_id in self.orgs
+                if org_id in self._listed_ids or org_id in self._stored_orgs
+            ),
+        }
+
+    @callback
+    def _async_schedule_save(self) -> None:
+        data = self._known_alarms_data()
+        if self._store and not self._closed and data != self._stored_data:
+            self._stored_data = data
+            self._store.async_delay_save(self._known_alarms_data, 1)
+
+    async def async_save_known_alarms(self) -> None:
+        """Save at once and stop detecting alarms (the integration is unloaded).
+
+        The next coordinator continues with the saved alarms. A request that is
+        still running must not report the same alarm as well.
+        """
+
+        self._closed = True
+
+        if self._store:
+            await self._store.async_save(self._known_alarms_data())
+
+    @callback
+    def async_release_events(self):
+        """Fire held events as soon as automations can react to them."""
+
+        if self.hass.state is CoreState.running:
+            self._async_fire_held_events()
+            return lambda: None
+
+        unsubs = []
+
+        @callback
+        def started(_hass) -> None:
+            unsubs.append(
+                async_call_later(
+                    self.hass, STARTED_DELAY_SECONDS, self._async_fire_held_events
+                )
+            )
+
+        unsubs.append(async_at_started(self.hass, started))
+
+        @callback
+        def cancel() -> None:
+            for unsub in unsubs:
+                unsub()
+
+        return cancel
+
+    @callback
+    def _async_fire_held_events(self, _now=None) -> None:
+        self._hold_events = False
+        held, self._held_events = self._held_events, []
+
+        for event in held:
+            alarm = self.get_alarm_by_id(event["alarm_id"])
+            if alarm is None or is_alarm_active(alarm):
+                self.hass.bus.async_fire(EVENT_NEW_ALARM, event)
+
+        self._async_schedule_save()
+
+    # ------------------------------------------------------------------
     # New-alarm event
     # ------------------------------------------------------------------
 
@@ -222,7 +354,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         alarm_id = alarm.get("id")
         org_id = alarm.get("organizationID")
 
-        if not alarm_id or alarm_id in self._known_alarm_ids:
+        if self._closed or not alarm_id or alarm_id in self._known_alarm_ids:
             return False
 
         self._known_alarm_ids.append(alarm_id)
@@ -238,20 +370,24 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
 
         org = self.org_info.get(org_id, {})
 
-        self.hass.bus.async_fire(
-            EVENT_NEW_ALARM,
-            {
-                "alarm_id": alarm_id,
-                "organization_id": org_id,
-                "organization_name": org.get("name"),
-                "keyword": alarm_keyword(alarm),
-                "message": alarm.get("message"),
-                "what3words": find_what3words(alarm.get("message")),
-                "alarm_groups": alarm_groups(alarm.get("alarmResources")),
-                "start_date": alarm.get("startDate"),
-                "source": source,
-            },
-        )
+        event = {
+            "alarm_id": alarm_id,
+            "organization_id": org_id,
+            "organization_name": org.get("name"),
+            "keyword": alarm_keyword(alarm),
+            "message": alarm.get("message"),
+            "what3words": find_what3words(alarm.get("message")),
+            "alarm_groups": alarm_groups(alarm.get("alarmResources")),
+            "start_date": alarm.get("startDate"),
+            "source": source,
+        }
+
+        if self._hold_events:
+            self._held_events.append(event)
+        else:
+            self.hass.bus.async_fire(EVENT_NEW_ALARM, event)
+
+        self._async_schedule_save()
 
         _LOGGER.info(
             "New GroupAlarm alarm %s for organization %s (detected via %s)",
@@ -445,6 +581,8 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         self._alarmed_pause_until = None
 
         new = False
+        first = not self._alarmed_seeded
+        self._alarmed_seeded = True
 
         for alarm in alarms:
             if (
@@ -453,6 +591,11 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 # Without a first alarm list nobody knows which ones are new.
                 or alarm["organizationID"] not in self._listed_ids
             ):
+                continue
+
+            if first and _is_old_news(alarm):
+                # Never closed and too old for the alarm list: not a new alarm.
+                self._seed_known_alarms([alarm.get("id")])
                 continue
 
             if self._async_handle_new_alarm(alarm, "alarmed"):
@@ -709,31 +852,8 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
             or now - self._last_slow_refresh >= SLOW_REFRESH_INTERVAL
         )
 
-    async def _async_refresh_slow_data_safe(self, now: datetime) -> None:
-        """Run the slow refresh without letting its errors stop alarm polling.
-
-        Until it succeeded once the own user is unknown, so the error is raised
-        in that case only.
-        """
-
-        try:
-            await self._async_refresh_slow_data(now)
-        except GroupAlarmAuthError:
-            raise
-        except Exception as err:
-            if self._last_slow_refresh is None:
-                raise
-
-            _LOGGER.warning(
-                "Refreshing GroupAlarm organizations/appointments failed, "
-                "keeping previous data: %s",
-                err,
-            )
-            # Retry after SLOW_REFRESH_RETRY.
-            self._last_slow_refresh = now - SLOW_REFRESH_INTERVAL + SLOW_REFRESH_RETRY
-
-    async def _async_refresh_slow_data(self, now: datetime) -> None:
-        """Refresh data that rarely changes: organizations, user, appointments."""
+    async def _async_load_account(self) -> None:
+        """Load the organizations and the own user."""
 
         organizations = await self.api.get_organizations()
         if not organizations:
@@ -747,22 +867,101 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         for org in self._organizations:
             self.org_info[org["id"]] = org
 
-        appointments = {}
+    @callback
+    def _async_start_slow_refresh(self, now: datetime) -> None:
+        """Refresh rarely changing data in the background.
 
-        if self.enable_appointments:
-            start = now.isoformat()
-            end = (now + timedelta(days=self.lookahead_days)).isoformat()
+        Runs after the alarms and apart from them: neither its duration nor its
+        errors (not even a rejected token) can affect the alarm polling.
+        """
 
-            for org in self._organizations:
-                org_id = org["id"]
-                if org_id not in self.orgs:
-                    continue
-                appointments[org_id] = await self._async_fetch_appointments(
+        if not self._slow_refresh_due(now) or (
+            self._slow_task and not self._slow_task.done()
+        ):
+            return
+
+        # The first update has just loaded the account itself.
+        account = self._last_slow_refresh is not None
+
+        if not account and not self.enable_appointments:
+            self._last_slow_refresh = now
+            return
+
+        create_task = (
+            self.config_entry.async_create_background_task
+            if self.config_entry
+            else self.hass.async_create_background_task
+        )
+        args = (self.hass,) if self.config_entry else ()
+        self._slow_task = create_task(
+            *args,
+            self._async_refresh_slow_data(now, account),
+            name=f"GroupAlarm {self.hub_name} organizations and appointments",
+        )
+
+    async def _async_refresh_slow_data(self, now: datetime, account: bool) -> None:
+        """Refresh organizations, user and appointments, keeping old data on errors."""
+
+        errors = []
+
+        if account:
+            try:
+                await self._async_load_account()
+            except Exception as err:
+                errors.append(err)
+
+        limited = any(isinstance(err, GroupAlarmRateLimitError) for err in errors)
+
+        if self.enable_appointments and not limited:
+            errors.extend(await self._async_refresh_appointments(now))
+
+        if not errors:
+            self._slow_failures = 0
+            self._last_slow_refresh = now
+            return
+
+        self._slow_failures += 1
+        _LOGGER.log(
+            logging.WARNING if self._slow_failures == 1 else logging.DEBUG,
+            "Refreshing GroupAlarm organizations/appointments failed, "
+            "keeping previous data: %s",
+            "; ".join(str(err) or err.__class__.__name__ for err in errors),
+        )
+
+        delay = min(
+            SLOW_REFRESH_RETRY * 2 ** min(self._slow_failures - 1, 10),
+            SLOW_REFRESH_INTERVAL,
+        )
+        for err in errors:
+            if isinstance(err, GroupAlarmRateLimitError) and err.retry_after:
+                delay = max(
+                    delay, timedelta(seconds=min(err.retry_after, MAX_RETRY_AFTER))
+                )
+        self._last_slow_refresh = now - SLOW_REFRESH_INTERVAL + delay
+
+    async def _async_refresh_appointments(self, now: datetime) -> list[Exception]:
+        """Load the appointments per organization. Returns the errors."""
+
+        start = now.isoformat()
+        end = (now + timedelta(days=self.lookahead_days)).isoformat()
+        errors = []
+
+        # Organizations with an error keep their previous appointments.
+        for org_id in self.orgs:
+            try:
+                self._appointments[org_id] = await self._async_fetch_appointments(
                     org_id, start, end
                 )
+            except Exception as err:
+                errors.append(err)
+                if isinstance(err, GroupAlarmRateLimitError):
+                    break
 
-        self._appointments = appointments
-        self._last_slow_refresh = now
+        if self.data is not None:
+            self.data["appointments"] = dict(self._appointments)
+            self.async_update_listeners()
+
+        return errors
 
     async def _async_fetch_appointments(self, org_id: int, start: str, end: str):
 
@@ -772,12 +971,20 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
             org_id=org_id,
         )
 
+        previous = {
+            (a.get("id"), a.get("startDate")): a
+            for a in self._appointments.get(org_id, [])
+        }
         cleaned = []
 
         for a in appointments:
 
             try:
-                full = await self.api.get_appointment(a["id"])
+                # Without a timestamp GroupAlarm returns the first occurrence of
+                # a recurring appointment, with the answers given for that one.
+                full = await self.api.get_appointment(
+                    a["id"], a.get("startDate") if a.get("recurrence") else None
+                )
 
                 participants = full.get("participants", [])
 
@@ -808,7 +1015,11 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 # Affects all appointments: keep the previous ones and retry.
                 raise
             except Exception as err:
-                _LOGGER.debug("Skipping appointment %s: %s", a.get("id"), err)
+                if not isinstance(a, dict):
+                    continue
+                _LOGGER.debug("Loading appointment %s failed: %s", a.get("id"), err)
+                if known := previous.get((a.get("id"), a.get("startDate"))):
+                    cleaned.append(known)
                 continue
 
         return cleaned
@@ -844,14 +1055,13 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
             latest_alarm = await self.api.get_alarm(alarm_id)
             if not isinstance(latest_alarm, dict):
                 raise TypeError("alarm details are not an object")
-        except (GroupAlarmAuthError, GroupAlarmRateLimitError):
-            # Handled by the update itself (re-authentication, backoff).
-            raise
         except Exception as err:
-            # The alarm list was fine: do not make every entity unavailable
-            # because the details of one alarm could not be loaded. Use the
+            # The alarm list was fine, so the token is, too: do not hold back
+            # the alarm because its details could not be loaded. Use the
             # previous details of this alarm or else its list entry, and try
-            # again on the next poll.
+            # again on the next poll (later if GroupAlarm asks to slow down).
+            if isinstance(err, GroupAlarmRateLimitError):
+                self._detail_limits[org_id] = err
             _LOGGER.log(
                 logging.DEBUG
                 if alarm_id in self._detail_error_logged
@@ -865,10 +1075,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
             if cached and cached["id"] == alarm_id:
                 return cached["alarm"]
 
-            # Without a feedback list the own answer is UNKNOWN.
-            fallback = {"feedback": None, **alarms[0]}
-            fallback["selfFeedback"] = self._build_self_feedback(fallback)
-            return fallback
+            return self._alarm_from_list(alarms[0])
 
         self._detail_error_logged.discard(alarm_id)
         latest_alarm["selfFeedback"] = self._build_self_feedback(latest_alarm)
@@ -882,12 +1089,63 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
 
         return latest_alarm
 
+    def _alarm_from_list(self, alarm: dict) -> dict:
+        """Entry of the alarm list in place of the details.
+
+        Without a feedback list the own answer is UNKNOWN. detailsLoaded tells
+        automations to wait for it instead of taking it as an answer.
+        """
+
+        alarm = {"feedback": None, **alarm, "detailsLoaded": False}
+        alarm["selfFeedback"] = self._build_self_feedback(alarm)
+        return alarm
+
     async def _async_fetch_org(self, org_id: int, now: datetime) -> dict:
         alarms = await self.api.get_alarms(org_id)
 
-        latest_alarm = await self._async_fetch_latest_alarm(org_id, alarms, now)
+        if (
+            self.data is None
+            or not alarms
+            or alarms[0].get("id") == self.get_latest_alarm_id(org_id)
+        ):
+            latest_alarm = await self._async_fetch_latest_alarm(org_id, alarms, now)
+            return {"alarms": alarms, "latest_alarm": latest_alarm}
 
-        return {"alarms": alarms, "latest_alarm": latest_alarm}
+        # Another alarm than before: show it at once, without waiting for slow
+        # details or for the other organizations.
+        details = asyncio.ensure_future(
+            self._async_fetch_latest_alarm(org_id, alarms, now)
+        )
+        try:
+            done, _ = await asyncio.wait({details}, timeout=DETAIL_WAIT_SECONDS)
+            if not done:
+                self._async_publish_org(
+                    org_id,
+                    {
+                        "alarms": alarms,
+                        "latest_alarm": self._alarm_from_list(alarms[0]),
+                    },
+                )
+            org_data = {"alarms": alarms, "latest_alarm": await details}
+        finally:
+            details.cancel()
+
+        self._async_publish_org(org_id, org_data)
+        return org_data
+
+    @callback
+    def _async_publish_org(self, org_id: int, org_data: dict) -> None:
+        """Show the data of one organization while the update still runs."""
+
+        now = datetime.now(UTC)
+        self._org_success[org_id] = now
+        self._update_unavailable_orgs(now)
+        self.data = {
+            **self.data,
+            "organizations": {**self.data["organizations"], org_id: org_data},
+        }
+        self.async_update_listeners()
+        self._detect_new_alarms_from_lists({org_id: org_data})
 
     def _detect_new_alarms_from_lists(self, organizations: dict) -> None:
         """First path: new alarm IDs in the per-organization alarm lists."""
@@ -897,9 +1155,29 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
             previous = self._listed_ids.get(org_id)
             self._listed_ids[org_id] = {alarm.get("id") for alarm in alarms}
 
+            latest = dict(org_data.get("latest_alarm") or (alarms[0] if alarms else {}))
+            latest.setdefault("organizationID", org_id)
+
             if previous is None:
-                # Do not fire for alarms that already existed at startup.
-                self._seed_known_alarms(alarm.get("id") for alarm in alarms)
+                # Do not fire for alarms that already existed at startup, except
+                # for those that started since the known alarms were stored.
+                missed = [
+                    alarm
+                    for alarm in alarms
+                    if org_id in self._stored_orgs
+                    and alarm.get("id") not in self._known_alarm_ids
+                    and not _is_old_news(alarm)
+                ]
+                self._seed_known_alarms(
+                    alarm.get("id") for alarm in alarms if alarm not in missed
+                )
+                for alarm in reversed(missed):
+                    self._async_handle_new_alarm(
+                        latest
+                        if alarm is alarms[0]
+                        else {"organizationID": org_id, **alarm},
+                        "alarm_list",
+                    )
                 continue
 
             if not alarms:
@@ -920,8 +1198,6 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                     {"organizationID": org_id, **alarm}, "alarm_list"
                 )
 
-            latest = dict(org_data.get("latest_alarm") or alarms[0])
-            latest.setdefault("organizationID", org_id)
             self._async_handle_new_alarm(latest, "alarm_list")
 
     async def _async_update_data(self):
@@ -929,8 +1205,8 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
 
         Alarms are polled on every update (1 request per organization while
         idle, 2 while an alarm is new or active). Organizations, the user and
-        appointments are refreshed only every SLOW_REFRESH_INTERVAL so that a
-        short scan interval does not flood the API.
+        appointments are refreshed only every SLOW_REFRESH_INTERVAL, in the
+        background, so that a short scan interval does not flood the API.
         """
 
         # The alarmed path and the feedback refresh at once, possibly while a
@@ -943,13 +1219,12 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         try:
             now = datetime.now(UTC)
 
-            if self._slow_refresh_due(now):
-                await self._async_refresh_slow_data_safe(now)
+            if self.user_id is None:
+                # Without the own user the own answer to an alarm is unknown.
+                await self._async_load_account()
 
-            result = {
-                "organizations": {},
-                "appointments": dict(self._appointments),
-            }
+            result = {"organizations": {}}
+            self._detail_limits = {}
 
             # Always poll the selected organizations, even if the (rarely
             # refreshed) organization list is incomplete.
@@ -996,6 +1271,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
 
             self._detect_new_alarms_from_lists(loaded)
             self._async_check_own_feedback(loaded)
+            self._async_schedule_save()
 
             self._async_auth_ok()
             self.last_success = datetime.now(UTC)
@@ -1010,7 +1286,11 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
 
             # Only a rate limit slows down the organizations that still work.
             limit = next(
-                (e for e in errors.values() if isinstance(e, GroupAlarmRateLimitError)),
+                (
+                    e
+                    for e in (*errors.values(), *self._detail_limits.values())
+                    if isinstance(e, GroupAlarmRateLimitError)
+                ),
                 None,
             )
             self._list_failures = self._list_failures + 1 if limit else 0
@@ -1018,6 +1298,9 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
             self.update_interval = timedelta(
                 seconds=max(base, backoff_seconds(base, self._list_failures, limit))
             )
+
+            self._async_start_slow_refresh(now)
+            result["appointments"] = dict(self._appointments)
 
             return result
 

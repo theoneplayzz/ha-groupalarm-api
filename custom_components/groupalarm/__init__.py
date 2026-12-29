@@ -24,7 +24,7 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
 )
-from .coordinator import GroupAlarmCoordinator
+from .coordinator import GroupAlarmCoordinator, known_alarms_store
 from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
@@ -75,6 +75,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         config_entry=entry,
     )
 
+    await coordinator.async_load_known_alarms()
     await coordinator.async_config_entry_first_refresh()
 
     _async_set_account_unique_id(hass, entry, coordinator.user_id)
@@ -90,6 +91,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     entry.async_on_unload(coordinator.async_stop_alarmed_polling)
 
     _async_remove_stale_devices(hass, entry, coordinator.orgs)
+
+    # Alarms that started during the restart: now the entities exist.
+    entry.async_on_unload(coordinator.async_release_events())
 
     return True
 
@@ -193,6 +197,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     )
 
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
+        coordinator = hass.data[DOMAIN].pop(entry.entry_id)
+        coordinator.async_stop_alarmed_polling()
+        await coordinator.async_save_known_alarms()
 
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await known_alarms_store(hass, entry.entry_id).async_remove()

@@ -126,8 +126,10 @@ Profilbild → **Profil**
 ## 📊 Entitäten
 
 Jede ausgewählte Organisation ist ein eigenes Gerät. Die Entitätsnamen werden in der Sprache von Home Assistant
-angezeigt (z. B. „Feuerwehr Rodenberg Letzter Alarm“), die Entitäts-IDs bleiben englisch und ändern sich beim
-Update nicht. Intern hängen die Entitäten an der Organisations-ID statt am Namen: Wird eine Organisation in
+angezeigt (z. B. „Feuerwehr Rodenberg Letzter Alarm“). Die Entitäts-IDs in den Tabellen sind Beispiele: `ORGNAME`
+ist der Name deiner Organisation, und je nach Sprache und Home-Assistant-Version kann auch der hintere Teil anders
+lauten (z. B. `sensor.ORGNAME_letzter_alarm`). Die echten IDs stehen unter **Einstellungen → Geräte & Dienste →
+GroupAlarm → Entitäten**. Bei einem Update ändern sie sich nicht. Intern hängen die Entitäten an der Organisations-ID statt am Namen: Wird eine Organisation in
 GroupAlarm umbenannt, entstehen keine neuen Entitäten. Ältere Installationen werden beim ersten Start von 2.4.0
 automatisch umgestellt, Bereiche, Labels und Dashboards bleiben erhalten.
 
@@ -146,6 +148,17 @@ automatisch umgestellt, Bereiche, Labels und Dashboards bleiben erhalten.
 - optionalContent
 - feedback
 - selfFeedback
+- detailsLoaded (`false`: bisher ist nur die Alarmliste bekannt, siehe unten)
+
+Ein neuer Alarm wartet höchstens 3 Sekunden auf seine Details. Antwortet GroupAlarm bis dahin nicht oder mit einem
+Fehler, erscheint er trotzdem mit den Daten der Alarmliste. Dann ist `detailsLoaded` `false` und `selfFeedback.state`
+steht auf `UNKNOWN`, bis die Details da sind. Automationen, die nur bei eigener Alarmierung reagieren sollen, warten
+deshalb kurz darauf:
+
+```yaml
+- wait_template: "{{ state_attr('sensor.ORGNAME_latest_alarm', 'detailsLoaded') }}"
+  timeout: "00:00:10"
+```
 
 ---
 
@@ -194,7 +207,24 @@ data:
   comment: "Komme direkt zum Gerätehaus"  # optional, max. 100 Zeichen
 ```
 
-Statt `entity_id` kann auch eine konkrete `alarm_id` angegeben werden.
+Nur mit `entity_id` geht die Antwort an den Alarm, den der Sensor gerade zeigt. Startet eine Automation über das
+Ereignis `groupalarm_new_alarm`, kann das noch der vorige Alarm sein. Dort deshalb **beides** angeben:
+
+```yaml
+triggers:
+  - trigger: event
+    event_type: groupalarm_new_alarm
+    event_data:
+      organization_id: 12345
+actions:
+  - action: groupalarm.send_alarm_feedback
+    data:
+      entity_id: sensor.ORGNAME_latest_alarm
+      alarm_id: "{{ trigger.event.data.alarm_id }}"
+      response: true
+```
+
+Eine `alarm_id` ohne `entity_id` reicht, solange nur ein GroupAlarm-Konto eingerichtet ist.
 
 Mit `response_variable` liefert die Aktion das Ergebnis zurück, statt bei einem Fehler abzubrechen:
 
@@ -226,7 +256,10 @@ triggers:
 Daten: `alarm_id`, `organization_id`, `organization_name`, `keyword` (Stichwort), `message`, `what3words`, `alarm_groups`,
 `start_date`, `source` (`alarmed` = zweiter Alarmierungsweg, `alarm_list` = normale Abfrage).
 
-Alarme, die beim Start von Home Assistant schon laufen, lösen kein Ereignis aus.
+Die Integration merkt sich die bekannten Alarme. Beginnt ein Alarm, während Home Assistant oder die Integration neu
+startet, kommt das Ereignis nach dem Start nach, sofern der Alarm noch läuft und höchstens 15 Minuten alt ist. Ein
+schon gemeldeter Alarm löst nach einem Neustart kein zweites Ereignis aus. Bei der ersten Einrichtung und bei einer neu
+ausgewählten Organisation gelten laufende Alarme als bekannt.
 
 ---
 
@@ -267,7 +300,7 @@ normale Abfrage, deshalb laufen beide Wege nebeneinander.
 ## 🩺 Diagnose
 
 Unter **Einstellungen → Geräte & Dienste → GroupAlarm → ⋮ → Diagnose herunterladen** gibt es eine Datei mit dem
-Zustand beider Alarmierungswege (ohne Token, ohne Alarmtexte und ohne Daten anderer Mitglieder).
+Zustand beider Alarmierungswege (ohne Token, ohne Alarmtexte, ohne deinen Kommentar und ohne Daten anderer Mitglieder).
 
 ---
 
@@ -307,6 +340,8 @@ Die Integration nutzt einen zentralen Coordinator:
 - Standard Scan Intervall: **30 Sekunden (konfigurierbar)**
 - API Lookahead für Termine: **30 Tage (konfigurierbar)**
 - Effiziente Bündelung aller API Requests
+- Termine werden im Hintergrund und getrennt von den Alarmen abgefragt. Ein Fehler dort betrifft nur den Kalender, der
+  dann die letzten Termine behält.
 
 ---
 

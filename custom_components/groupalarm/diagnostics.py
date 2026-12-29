@@ -14,9 +14,11 @@ TO_REDACT = {CONF_API_TOKEN}
 
 
 def _alarm_summary(alarm: dict | None) -> dict | None:
-    # Only metadata: no alarm text and no data of other members.
+    # Only metadata: no alarm text, no comment and no data of other members.
     if not alarm:
         return None
+
+    own = alarm.get("selfFeedback")
 
     return {
         "id": alarm.get("id"),
@@ -26,7 +28,9 @@ def _alarm_summary(alarm: dict | None) -> dict | None:
         "endDate": alarm.get("endDate"),
         "active": is_alarm_active(alarm),
         "feedback_entries": len(alarm.get("feedback") or []),
-        "selfFeedback": alarm.get("selfFeedback"),
+        "selfFeedback": (
+            async_redact_data(own, {"comment"}) if isinstance(own, dict) else own
+        ),
     }
 
 

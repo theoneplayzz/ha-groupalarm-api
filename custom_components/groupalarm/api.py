@@ -177,8 +177,13 @@ class GroupAlarmAPI:
     async def get_user(self):
         return await self._get(f"{BASE_URL}/user")
 
-    async def get_appointment(self, appointment_id: int):
-        return await self._get(f"{BASE_URL}/appointment/{appointment_id}")
+    async def get_appointment(self, appointment_id: int, timestamp: str | None = None):
+        """One appointment, or the occurrence of a recurring one at timestamp."""
+
+        return await self._get(
+            f"{BASE_URL}/appointment/{appointment_id}",
+            params={"timestamp": timestamp} if timestamp else None,
+        )
 
     async def get_appointments(self, start: str, end: str, org_id: int | None = None, type_: str = "organization"):
 
@@ -196,7 +201,7 @@ class GroupAlarmAPI:
         if isinstance(data, list):
             return data
 
-        return data.get("appointments", [])
+        return (data.get("appointments") if isinstance(data, dict) else None) or []
 
     async def get_main_device(self):
         """Return the main app device of the token owner (needed for feedback)."""

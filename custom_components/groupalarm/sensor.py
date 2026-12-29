@@ -103,4 +103,6 @@ class GroupAlarmLatestSensor(GroupAlarmOrgEntity, SensorEntity):
             "feedback": latest.get("feedback"),
             "feedbackSummary": _feedback_summary(latest.get("feedback")),
             "selfFeedback": latest.get("selfFeedback"),
+            # False: only the alarm list is known so far, selfFeedback follows.
+            "detailsLoaded": bool(latest) and latest.get("detailsLoaded", True),
         }

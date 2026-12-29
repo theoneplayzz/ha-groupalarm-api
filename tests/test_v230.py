@@ -1,6 +1,6 @@
 """Tests for v2.3.0: second alarm path, new-alarm event, feedback result, diagnostics."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from homeassistant.util import dt as dt_util
@@ -21,7 +21,7 @@ USER = 164132
 def make_alarm(alarm_id, end=None, org=ORG, self_state="WAITING"):
     return {
         "id": alarm_id, "organizationID": org,
-        "startDate": "2026-12-15T17:00:00Z", "endDate": end,
+        "startDate": datetime.now(UTC).isoformat(), "endDate": end,
         "creatorName": "Leitstelle", "message": "Text ///tisch.lampe.wald", "event": {"name": "T-VUK1"},
         "alarmResources": {"scenarios": [{"name": "03_ROD Rüstzug 1"}]},
         "feedback": [{"userID": USER, "feedback": False, "state": self_state}],
