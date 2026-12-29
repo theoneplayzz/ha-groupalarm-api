@@ -21,6 +21,7 @@ from .test_v230 import API, ORG, OTHER_ORG, USER, make_alarm, tick
 NEW = "groupalarm_new_alarm"
 SENSOR = "sensor.feuerwehr_rodenberg_latest_alarm"
 CALENDAR = "calendar.groupalarm_jannis"
+WAIT = "custom_components.groupalarm.coordinator.DETAIL_WAIT_SECONDS"
 CLOSED = "2026-12-01T10:00:00Z"
 
 
@@ -330,28 +331,101 @@ async def test_refused_details_do_not_hold_back_the_alarm(hass, server, error):
 async def test_slow_details_follow_later(hass, server):
     events = async_capture_events(hass, NEW)
     entry = await start(hass)
+    coordinator = hass.data["groupalarm"][entry.entry_id]
     states = async_capture_events(hass, "state_changed")
     server.wait["alarm"] = asyncio.Event()
     server.alarms = [running(200, self_state="NOT_ALARMED"), *server.alarms]
-    with patch("custom_components.groupalarm.coordinator.DETAIL_WAIT_SECONDS", 0.05):
-        refresh = hass.async_create_task(
-            hass.data["groupalarm"][entry.entry_id].async_refresh()
-        )
-        await asyncio.sleep(0.02)
-        assert hass.states.get(SENSOR).state == "100"
-        await asyncio.sleep(0.1)
-        assert not refresh.done()
+    with patch(WAIT, 0.05):
+        await asyncio.wait_for(coordinator.async_refresh(), 1)
         assert ids(events) == [200]
         assert hass.states.get(SENSOR).attributes["detailsLoaded"] is False
+        # The next poll neither waits nor asks again, and sees the next alarm.
+        await asyncio.wait_for(coordinator.async_refresh(), 0.04)
+        assert server.calls.count(("alarm", 200)) == 1
         server.wait["alarm"].set()
-        await refresh
-    await hass.async_block_till_done()
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert hass.states.get(SENSOR).attributes["detailsLoaded"] is True
+        server.wait["alarm"] = asyncio.Event()
+        await coordinator.async_refresh()  # known details stay while they reload
+        assert hass.states.get(SENSOR).attributes["detailsLoaded"] is True
+        server.alarms = [running(201), *server.alarms]
+        await asyncio.wait_for(coordinator.async_refresh(), 1)
+        assert ids(events) == [200, 201]
+        assert hass.states.get(SENSOR).attributes["selfFeedback"]["state"] == "UNKNOWN"
+        server.wait["alarm"].set()
+        await hass.async_block_till_done(wait_background_tasks=True)
     seen = [
         (e.data["new_state"].state, e.data["new_state"].attributes["selfFeedback"]["state"])
         for e in states if e.data["entity_id"] == SENSOR
     ]
-    assert seen == [("200", "UNKNOWN"), ("200", "NOT_ALARMED")]
+    assert seen == [
+        ("200", "UNKNOWN"), ("200", "NOT_ALARMED"), ("201", "UNKNOWN"), ("201", "WAITING"),
+    ]
+
+
+async def test_slow_details_do_not_delay_the_setup(hass, server):
+    new = async_capture_events(hass, NEW)
+    own = async_capture_events(hass, "groupalarm_own_feedback")
+    entry = await start(hass)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    server.wait["alarm"] = asyncio.Event()
+    server.alarms = [running(200, self_state="RESPONDED"), *server.alarms]
+    with patch(WAIT, 0.05):
+        assert await asyncio.wait_for(hass.config_entries.async_setup(entry.entry_id), 2)
+    assert ids(new) == [200]
+    server.wait["alarm"].set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(SENSOR).attributes["selfFeedback"]["state"] == "RESPONDED"
+    assert own == []  # may have been answered before the start
+
+
+async def test_answer_during_slow_details(hass, server):
+    server.alarms = [running(200), *server.alarms]
+    entry = await start(hass)
+    coordinator = hass.data["groupalarm"][entry.entry_id]
+    with patch(WAIT, 0.05):
+        server.wait["alarm"] = old = asyncio.Event()
+        await coordinator.async_refresh()
+        server.alarms[0] = {**running(200, self_state="RESPONDED")}
+        server.wait = {}
+        await coordinator._async_refresh_alarm(200)
+        old.set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(SENSOR).attributes["selfFeedback"]["state"] == "RESPONDED"
+
+
+@pytest.mark.parametrize("details", [{}, {"id": 999, "feedback": []}, {"error": "x"}])
+async def test_useless_details_do_not_swallow_the_alarm(hass, server, details):
+    events = async_capture_events(hass, NEW)
+    await start(hass)
+    server.alarms = [running(200), *server.alarms]
+    with patch.object(server, "get_alarm", return_value=details):
+        await tick(hass, 6)
     assert ids(events) == [200]
+    state = hass.states.get(SENSOR)
+    assert (state.state, state.attributes["detailsLoaded"]) == ("200", False)
+
+
+@pytest.mark.parametrize("feedback", [{}, {"feedback": None}])
+async def test_details_without_answers_are_not_an_answer(hass, server, feedback):
+    await start(hass)
+    server.alarms = [running(200), *server.alarms]
+    with patch.object(server, "get_alarm", return_value={"id": 200, **feedback}):
+        await tick(hass, 6)
+    state = hass.states.get(SENSOR)
+    assert state.attributes["selfFeedback"]["state"] == "UNKNOWN"
+    assert state.attributes["detailsLoaded"] is False
+
+
+async def test_reported_alarms_are_never_forgotten(hass, server):
+    entry = await start(hass)
+    coordinator = hass.data["groupalarm"][entry.entry_id]
+    coordinator._alarmed_ids = {7}
+    coordinator._seed_known_alarms([7])
+    for alarm_id in range(1000, 1300):
+        coordinator._async_handle_new_alarm(running(alarm_id), "alarmed")
+    assert len(coordinator._known_alarm_ids) == 200
+    assert {7, 100, 1299} <= set(coordinator._known_alarm_ids)
 
 
 async def test_quick_details_never_show_an_unknown_answer(hass, server):
@@ -419,3 +493,16 @@ async def test_diagnostics_hide_the_own_comment(hass, server):
     assert diag["organizations"][ORG]["latest_details"]["selfFeedback"]["state"] == "RESPONDED"
 
 
+
+
+@pytest.mark.parametrize("answer", ["null", '"x"'])
+async def test_no_appointment_list_is_an_error(hass, aioclient_mock, answer):
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+    aioclient_mock.get(
+        "https://app.groupalarm.com/api/v1/appointments/calendar", text=answer,
+        headers={"Content-Type": "application/json"},
+    )
+    api = GroupAlarmAPI(async_get_clientsession(hass), "t")
+    with pytest.raises(ValueError):
+        await api.get_appointments("a", "b", 1)

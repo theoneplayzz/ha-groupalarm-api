@@ -201,7 +201,11 @@ class GroupAlarmAPI:
         if isinstance(data, list):
             return data
 
-        return (data.get("appointments") if isinstance(data, dict) else None) or []
+        if not isinstance(data, dict):
+            # Not an empty calendar: the previous appointments must be kept.
+            raise ValueError("GroupAlarm returned no appointment list")
+
+        return data.get("appointments") or []
 
     async def get_main_device(self):
         """Return the main app device of the token owner (needed for feedback)."""
