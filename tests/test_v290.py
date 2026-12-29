@@ -394,6 +394,50 @@ async def test_answer_during_slow_details(hass, server):
     assert hass.states.get(SENSOR).attributes["selfFeedback"]["state"] == "RESPONDED"
 
 
+async def test_answer_while_details_are_awaited(hass, server):
+    """The answer is given within the first seconds of a slow request."""
+    entry = await start(hass)
+    coordinator = hass.data["groupalarm"][entry.entry_id]
+    server.alarms = [running(200), *server.alarms]
+    original = server.get_alarm
+
+    async def stale(self, alarm_id):
+        alarm = next(dict(a) for a in server.alarms if a["id"] == alarm_id)
+        await slow.wait()
+        return alarm
+
+    slow = asyncio.Event()
+    with patch(WAIT, 0.1):
+        with patch.object(server, "get_alarm", stale):
+            poll = hass.async_create_task(coordinator.async_refresh())
+            await asyncio.sleep(0.03)
+        assert server.get_alarm is original
+        server.alarms[0] = running(200, self_state="RESPONDED")
+        await coordinator._async_refresh_alarm(200)
+        await poll
+        slow.set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(SENSOR).attributes["selfFeedback"]["state"] == "RESPONDED"
+
+
+async def test_late_rate_limit_slows_down(hass, server):
+    entry = await start(hass)
+    coordinator = hass.data["groupalarm"][entry.entry_id]
+    server.wait["alarm"] = asyncio.Event()
+    server.fail["alarm"] = GroupAlarmRateLimitError("", 120)
+    server.alarms = [running(200), *server.alarms]
+    with patch(WAIT, 0.05):
+        await coordinator.async_refresh()
+        assert coordinator.update_interval == timedelta(seconds=5)
+        server.wait["alarm"].set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+        server.fail = {}
+        await coordinator.async_refresh()
+    assert coordinator.update_interval == timedelta(seconds=120)
+    await coordinator.async_refresh()
+    assert coordinator.update_interval == timedelta(seconds=5)
+
+
 @pytest.mark.parametrize("details", [{}, {"id": 999, "feedback": []}, {"error": "x"}])
 async def test_useless_details_do_not_swallow_the_alarm(hass, server, details):
     events = async_capture_events(hass, NEW)

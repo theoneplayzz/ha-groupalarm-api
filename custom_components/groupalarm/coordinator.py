@@ -274,7 +274,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
             _LOGGER.warning("Loading the known GroupAlarm alarms failed: %s", err)
             return
 
-        self._known_alarm_ids = known[-KNOWN_ALARMS_MAX:]
+        self._known_alarm_ids = known
         self._stored_orgs = orgs
         self._stored_data = data
 
@@ -517,9 +517,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
 
         for org_id, alarm_id in others:
             try:
-                alarm = await self.api.get_alarm(alarm_id)
-                if not isinstance(alarm, dict):
-                    raise TypeError("alarm details are not an object")
+                alarm = await self._async_get_details(alarm_id)
                 own = self._build_self_feedback(alarm)
             except Exception as err:  # never affects the entities
                 # Token errors and rate limits are handled by the normal polling.
@@ -790,6 +788,9 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                     "message": "Feedback was already given and cannot be changed",
                 }
 
+        # Certainly given now and not before the start.
+        self._own_feedback_unknown.discard(alarm_id)
+
         if comment:
             # GroupAlarm accepts a comment right after the feedback with 200,
             # but drops it if the feedback is not stored yet. Wait briefly.
@@ -833,12 +834,20 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         await asyncio.sleep(COMMENT_DELAY_SECONDS)
 
         try:
-            own = self._build_self_feedback(await self.api.get_alarm(alarm_id))
+            own = self._build_self_feedback(await self._async_get_details(alarm_id))
         except Exception as err:
             _LOGGER.debug("Checking the feedback of alarm %s failed: %s", alarm_id, err)
             return None
 
         return bool(own["feedback"]) if own["state"] == "RESPONDED" else None
+
+    async def _async_get_details(self, alarm_id: int) -> dict:
+        """Details of an alarm, an error if they are of no or another alarm."""
+
+        alarm = await self.api.get_alarm(alarm_id)
+        if not isinstance(alarm, dict) or alarm.get("id") != alarm_id:
+            raise ValueError("GroupAlarm returned no details of this alarm")
+        return alarm
 
     def _build_self_feedback(self, alarm: dict):
         """Berechnet eigenes Feedback aus Alarmdaten"""
@@ -1082,11 +1091,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
             return cached["alarm"]
 
         try:
-            latest_alarm = await self.api.get_alarm(alarm_id)
-            if not isinstance(latest_alarm, dict):
-                raise TypeError("alarm details are not an object")
-            if latest_alarm.get("id") != alarm_id:
-                raise ValueError("the details belong to no or another alarm")
+            latest_alarm = await self._async_get_details(alarm_id)
         except Exception as err:
             # The alarm list was fine, so the token is, too: do not hold back
             # the alarm because its details could not be loaded. Use the
@@ -1157,16 +1162,18 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 self._async_fetch_latest_alarm(org_id, alarms, now),
                 f"details of alarm {alarm_id}",
             )
+            # Known from the start, so a new own answer can discard it.
+            self._detail_tasks[org_id] = (alarm_id, task)
             await asyncio.wait({task}, timeout=DETAIL_WAIT_SECONDS)
 
-            if task.done() and not task.cancelled():
-                return task.result()
-
             if not task.done():
-                self._detail_tasks[org_id] = (alarm_id, task)
                 task.add_done_callback(
                     lambda done: self._async_details_loaded(org_id, alarm_id, done)
                 )
+            elif self._detail_tasks.get(org_id) == (alarm_id, task):
+                del self._detail_tasks[org_id]
+                if not task.cancelled():
+                    return task.result()
 
         return self._latest_alarm_so_far(org_id, alarms)
 
@@ -1319,7 +1326,6 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 await self._async_load_account()
 
             result = {"organizations": {}}
-            self._detail_limits = {}
 
             # Always poll the selected organizations, even if the (rarely
             # refreshed) organization list is incomplete.
@@ -1392,6 +1398,7 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 ),
                 None,
             )
+            self._detail_limits = {}
             self._list_failures = self._list_failures + 1 if limit else 0
             base = max(int(self.scan_interval), MIN_SCAN_INTERVAL)
             self.update_interval = timedelta(
