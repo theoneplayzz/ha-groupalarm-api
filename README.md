@@ -270,12 +270,24 @@ Ereignis `groupalarm_own_feedback`, egal ob du in der App, über Home Assistant 
 
 Die Sensoren zeigen nur den neuesten Alarm. Das Ereignis kommt auch für andere laufende Alarme, die höchstens eine
 Stunde alt sind, z. B. wenn die Leitstelle denselben Alarm doppelt auslöst. Je Organisation werden dafür höchstens drei
-weitere Alarme abgefragt, und nur solange dort noch keine Antwort von dir steht.
+weitere Alarme abgefragt, und nur solange dort noch keine Antwort von dir steht (doppelte Alarme bis zum Alarmende).
 
 Daten: `alarm_id`, `organization_id`, `organization_name`, `response` (`true` = Zusage, `false` = Absage), `keyword`,
 `message`, `start_date`, `latest` (`true` = der Alarm, den die Sensoren zeigen).
 
 Antworten, die beim Start von Home Assistant schon vorliegen, lösen kein Ereignis aus.
+
+---
+
+## 👥 Doppelte Alarme: Antworten zusammenzählen
+
+Löst die Leitstelle denselben Alarm doppelt aus, verteilen sich die Antworten auf beide Alarme. Das Attribut
+`combinedFeedbackSummary` am Latest-Alarm-Sensor zählt sie zusammen (`positive`, `negative`, `waiting`). Jedes Mitglied
+zählt einmal: Eine Antwort geht vor „offen“, und bei zwei verschiedenen Antworten zählt die spätere.
+`feedbackSummary` enthält weiter nur den neuesten Alarm.
+
+Als doppelt gelten Alarme einer Organisation mit gleichem Stichwort und gleichem Text (ohne Datum und Uhrzeit), die
+höchstens eine Minute auseinander liegen. Ohne doppelten Alarm sind beide Attribute gleich.
 
 ---
 

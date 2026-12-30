@@ -73,12 +73,12 @@ async def test_answer_on_the_older_alarm(hass, feedback):
     assert state.state == "201"
     assert state.attributes["selfFeedback"]["state"] == "WAITING"
 
-    # Only once, and no more requests for the answered alarm.
+    # Only once. The duplicate is still loaded for the combined feedback.
     calls = track_details(api)
     await tick(hass, 18)
     await tick(hass, 24)
     assert len(events) == 1
-    assert set(calls) == {201}
+    assert set(calls) == {201, 200}
 
 
 async def test_answer_on_the_latest_alarm(hass):

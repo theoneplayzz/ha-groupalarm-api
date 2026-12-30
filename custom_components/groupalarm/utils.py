@@ -34,18 +34,73 @@ def alarm_keyword(alarm: dict | None) -> str | None:
     return event.get("name") if isinstance(event, dict) else None
 
 
+def _parse_time(value) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
 def alarm_age_seconds(alarm: dict | None) -> float | None:
     """Seconds since the alarm started, None without a readable startDate."""
 
-    try:
-        start = datetime.fromisoformat(alarm["startDate"].replace("Z", "+00:00"))
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return None
+    start = _parse_time((alarm or {}).get("startDate"))
+    return (datetime.now(UTC) - start).total_seconds() if start else None
 
-    if start.tzinfo is None:
-        start = start.replace(tzinfo=UTC)
 
-    return (datetime.now(UTC) - start).total_seconds()
+# The control centre can trigger the same alarm twice. Both have the same
+# keyword and text (apart from the time) and start within this many seconds.
+DUPLICATE_MAX_SECONDS = 60
+_DATE_TIME = re.compile(r"\d{1,2}\.\d{1,2}\.\d{2,4}(?:,?\s+\d{1,2}:\d{2}(?::\d{2})?)?")
+
+
+def _alarm_text(alarm: dict) -> str:
+    return " ".join(_DATE_TIME.sub("", str(alarm.get("message") or "")).split())
+
+
+def is_duplicate_alarm(alarm: dict, other: dict) -> bool:
+    """Whether both alarms are the same alarm that was triggered twice."""
+
+    start = _parse_time(alarm.get("startDate"))
+    other_start = _parse_time(other.get("startDate"))
+
+    return (
+        start is not None
+        and other_start is not None
+        and abs((start - other_start).total_seconds()) <= DUPLICATE_MAX_SECONDS
+        and alarm_keyword(alarm) == alarm_keyword(other)
+        and _alarm_text(alarm) == _alarm_text(other)
+    )
+
+
+def merge_feedback(*feedback_lists) -> list[dict]:
+    """Join the feedback of several alarms, with one entry per member.
+
+    An answer beats an open entry, and the later of two answers counts.
+    """
+
+    ranks = {"RESPONDED": 2, "WAITING": 1}
+    oldest = datetime.min.replace(tzinfo=UTC)
+    members: dict = {}
+    unknown = []
+
+    for feedback in feedback_lists:
+        for entry in feedback if isinstance(feedback, list) else []:
+            user_id = entry.get("userID")
+            if user_id is None:
+                unknown.append(entry)
+                continue
+
+            rank = (
+                ranks.get(entry.get("state"), 0),
+                _parse_time(entry.get("responseTime")) or oldest,
+            )
+            if user_id not in members or rank > members[user_id][0]:
+                members[user_id] = (rank, entry)
+
+    return [entry for _, entry in members.values()] + unknown
 
 
 # what3words addresses: three words joined by dots, e.g. ///tisch.lampe.wald

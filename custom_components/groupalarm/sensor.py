@@ -102,6 +102,10 @@ class GroupAlarmLatestSensor(GroupAlarmOrgEntity, SensorEntity):
             "optionalContent": latest.get("optionalContent"),
             "feedback": latest.get("feedback"),
             "feedbackSummary": _feedback_summary(latest.get("feedback")),
+            # Including the same alarm triggered twice, each member counts once.
+            "combinedFeedbackSummary": _feedback_summary(
+                self.coordinator.combined_feedback(self.org_id)
+            ),
             "selfFeedback": latest.get("selfFeedback"),
             # False: only the alarm list is known so far, selfFeedback follows.
             "detailsLoaded": bool(latest) and latest.get("detailsLoaded", True),
