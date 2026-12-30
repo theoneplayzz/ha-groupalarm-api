@@ -21,7 +21,14 @@ from .api import (
     GroupAlarmRateLimitError,
 )
 from .const import DOMAIN, EVENT_AUTH_FAILED, EVENT_NEW_ALARM, EVENT_OWN_FEEDBACK
-from .utils import alarm_age_seconds, alarm_keyword, find_what3words, is_alarm_active
+from .utils import (
+    alarm_age_seconds,
+    alarm_keyword,
+    find_what3words,
+    is_alarm_active,
+    is_duplicate_alarm,
+    merge_feedback,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -208,6 +215,8 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
         # Alarms whose answer was still unknown at the start (may be an old one).
         self._own_feedback_unknown: set[int] = set()
         self._other_alarms_task: asyncio.Task | None = None
+        # Feedback of duplicates of the latest alarm: {org: {alarm: feedback}}.
+        self._duplicate_feedback: dict[int, dict[int, list]] = {}
 
         # Second alarm path (GET /alarms/alarmed).
         self._alarmed_seeded = False
@@ -487,16 +496,31 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                     org_id, latest, latest=True, silent=silent
                 )
 
+            # Duplicates of the latest alarm are loaded as long as they run,
+            # because their answers count, too. Others only until answered.
+            duplicates = self._duplicate_ids(org_data)
+            self._duplicate_feedback[org_id] = {
+                alarm_id: feedback
+                for alarm_id, feedback in self._duplicate_feedback.get(
+                    org_id, {}
+                ).items()
+                if alarm_id in duplicates
+            }
+
             candidates = [
                 (org_id, alarm["id"])
                 for alarm in (org_data.get("alarms") or [])[1:]
                 if isinstance(alarm, dict)
                 and alarm.get("id")
-                and alarm["id"] not in self._own_feedback_done
+                and (
+                    alarm["id"] in duplicates
+                    or alarm["id"] not in self._own_feedback_done
+                )
                 and is_alarm_active(alarm)
                 and (age := alarm_age_seconds(alarm)) is not None
                 and age <= OTHER_ALARMS_MAX_AGE
             ]
+            candidates.sort(key=lambda item: item[1] not in duplicates)
             others.extend(candidates[:OTHER_ALARMS_MAX])
 
         if not others or (
@@ -536,6 +560,57 @@ class GroupAlarmCoordinator(DataUpdateCoordinator):
                 latest=False,
                 silent=silent,
             )
+            self._async_store_duplicate_feedback(org_id, alarm_id, alarm)
+
+    @staticmethod
+    def _duplicate_ids(org_data: dict) -> set[int]:
+        """IDs of alarms that are the latest alarm, triggered another time."""
+
+        alarms = [a for a in org_data.get("alarms") or [] if isinstance(a, dict)]
+        return {
+            alarm["id"]
+            for alarm in alarms[1:]
+            if alarm.get("id") and is_duplicate_alarm(alarms[0], alarm)
+        }
+
+    @callback
+    def _async_store_duplicate_feedback(
+        self, org_id: int, alarm_id: int, alarm: dict
+    ) -> None:
+        """Keep the answers of a duplicate and show them if they changed."""
+
+        org_data = (self.data or {}).get("organizations", {}).get(org_id) or {}
+        feedback = alarm.get("feedback")
+
+        if (
+            self._closed
+            or not isinstance(feedback, list)
+            or alarm_id not in self._duplicate_ids(org_data)
+        ):
+            return
+
+        stored = self._duplicate_feedback.setdefault(org_id, {})
+        if stored.get(alarm_id) != feedback:
+            stored[alarm_id] = feedback
+            self.async_update_listeners()
+
+    def combined_feedback(self, org_id: int) -> list[dict]:
+        """Feedback of the latest alarm and its duplicates, once per member."""
+
+        org_data = self.data["organizations"].get(org_id) or {}
+        latest = org_data.get("latest_alarm") or {}
+        duplicates = self._duplicate_ids(org_data)
+
+        return merge_feedback(
+            latest.get("feedback"),
+            *(
+                feedback
+                for alarm_id, feedback in self._duplicate_feedback.get(
+                    org_id, {}
+                ).items()
+                if alarm_id in duplicates
+            ),
+        )
 
     # ------------------------------------------------------------------
     # Second alarm path: GET /alarms/alarmed
